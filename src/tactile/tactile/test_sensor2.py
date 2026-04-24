@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""ROS 2 publishers for left and right tactile sensors (with 12x32 virtual extension)."""
+"""ROS 2 publishers for left and right tactile sensors (with 12x32 virtual extension).
+将触觉信息resize出来，但是触觉感知的逻辑仍然是原始逻辑，也就是归一化的逻辑，这个逻辑无法比较力的绝对大小，感觉对于我们的任务不是很符合。"""
 
 import time
 import threading
@@ -15,7 +16,8 @@ from rclpy.executors import MultiThreadedExecutor
 from rummy_tactile_msgs.msg import TactileInput
 
 
-THRESHOLD   = 15
+THRESHOLD   = 8
+SWITCH_THR  = 10        # 门控切换阈值（建议先试 8 或 10）
 NOISE_SCALE = 50
 BAUD        = 2_000_000
 
@@ -482,6 +484,8 @@ class TactileSensorNodeLeft(Node):
         self._prev = np.zeros((16, 16))
         self._median: np.ndarray | None = None
         self._last_pub = time.time()
+        self._last_dbg = 0.0
+        self._dbg_period = 0.5
 
         self._extender = VirtualExtender12x32()
 
@@ -537,11 +541,34 @@ class TactileSensorNodeLeft(Node):
 
                 if latest is not None:
                     frame = np.clip(latest - self._median - THRESHOLD, 0, 100)
-                    denom = NOISE_SCALE if np.max(frame) < THRESHOLD else np.max(frame)
+                    n = np.max(frame)
+                    denom = NOISE_SCALE if n < SWITCH_THR else n
                     norm = frame / (denom + 1e-9)
 
                     filt = _temporal_filter(norm, self._prev)
                     self._prev = filt
+
+                    # ===== DEBUG: 0.5s 打印一次关键量（用于左右对比）=====
+                    now = time.time()
+                    if now - self._last_dbg >= self._dbg_period and self._median is not None and latest is not None:
+                        raw_max  = float(np.max(latest))
+                        med_max  = float(np.max(self._median))
+                        diff_max = float(np.max(latest - self._median))
+                        frame_max = float(np.max(frame))
+                        norm_max = float(np.max(norm))
+                        filt_max = float(np.max(filt))
+
+                        # 额外：看右边缘是否有信号（虚拟延拓触发相关）
+                        edge_max = float(np.max(frame[:, 14:16]))
+
+                        self.get_logger().info(
+                            f"[LEFT DBG] raw_max={raw_max:.1f} med_max={med_max:.1f} "
+                            f"diff_max={diff_max:.1f} frame_max={frame_max:.2f} "
+                            f"denom={float(denom):.2f} norm_max={norm_max:.3f} filt_max={filt_max:.3f} "
+                            f"edge14_15_max={edge_max:.2f}"
+                        )
+                        self._last_dbg = now
+                    # ===== DEBUG END =====
 
                     # === [MOD] 去掉旋转/翻转：不再对采集后的触觉图做任何几何变换 ===
                     rotated_filt = filt  # 原来是 np.flipud(filt)
@@ -584,6 +611,8 @@ class TactileSensorNodeRight(Node):
         self._prev = np.zeros((16, 16))
         self._median: np.ndarray | None = None
         self._last_pub = time.time()
+        self._last_dbg = 0.0
+        self._dbg_period = 0.5
 
         self._extender = VirtualExtender12x32()
 
@@ -639,14 +668,36 @@ class TactileSensorNodeRight(Node):
 
                 if latest is not None:
                     frame = np.clip(latest - self._median - THRESHOLD, 0, 100)
-                    denom = NOISE_SCALE if np.max(frame) < THRESHOLD else np.max(frame)
+                    n = np.max(frame)
+                    swith_thr_r = SWITCH_THR - 2
+                    denom = NOISE_SCALE if n < swith_thr_r else n
                     norm = frame / (denom + 1e-9)
 
                     filt = _temporal_filter(norm, self._prev)
                     self._prev = filt
 
+                    # ===== DEBUG: 0.5s 打印一次关键量（用于左右对比）=====
+                    now = time.time()
+                    if now - self._last_dbg >= self._dbg_period and self._median is not None and latest is not None:
+                        raw_max  = float(np.max(latest))
+                        med_max  = float(np.max(self._median))
+                        diff_max = float(np.max(latest - self._median))
+                        frame_max = float(np.max(frame))
+                        norm_max = float(np.max(norm))
+                        filt_max = float(np.max(filt))
+                        edge_max = float(np.max(frame[:, 14:16]))
+
+                        self.get_logger().info(
+                            f"[RIGHT DBG] raw_max={raw_max:.1f} med_max={med_max:.1f} "
+                            f"diff_max={diff_max:.1f} frame_max={frame_max:.2f} "
+                            f"denom={float(denom):.2f} norm_max={norm_max:.3f} filt_max={filt_max:.3f} "
+                            f"edge14_15_max={edge_max:.2f}"
+                        )
+                        self._last_dbg = now
+                    # ===== DEBUG END =====
+
                     # === [MOD] 去掉旋转/翻转：不再对采集后的触觉图做任何几何变换 ===
-                    rotated_filt = filt  # 原来是 np.flipud(np.rot90(filt, k=5))
+                    rotated_filt = np.rot90(filt, k=2)  # 原来是 np.flipud(np.rot90(filt, k=5))
 
                     real_12x16 = rotated_filt[:12, :].astype(np.float32)
                     out_12x32 = self._extender.extend(real_12x16)
